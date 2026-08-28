@@ -78,6 +78,8 @@ def parse_args():
     p.add_argument("--embedder-gpu", action="store_true", help="Use GPU for DeepSORT embedder")
     p.add_argument("--max-frames", type=int, default=0,
                    help="Process at most this many frames (0 = process entire video)")
+    p.add_argument("--proc-scale", type=float, default=1.0,
+                   help="Downscale factor for YOLO processing only (e.g. 0.5). Output remains full-res.")
     return p.parse_args()
 
 
@@ -398,6 +400,10 @@ def recover_track_candidate_dynamic(
 def main():
     args = parse_args()
 
+    proc_scale = float(args.proc_scale)
+    if not (0.05 <= proc_scale <= 1.0):
+        raise ValueError("--proc-scale must be in [0.05, 1.0]")
+
     allowed_classes = None
     if args.target_classes:
         allowed_classes = {c.strip().lower() for c in args.target_classes}
@@ -429,6 +435,10 @@ def main():
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fx, fy = w / 2.0, h / 2.0
+
+    proc_w = max(1, int(round(w * proc_scale)))
+    proc_h = max(1, int(round(h * proc_scale)))
+    inv_scale = 1.0 / proc_scale
 
     panel_w = max(240, int(args.panel_width))
     tile_flow = not bool(args.no_flow)
@@ -525,8 +535,14 @@ def main():
                 flow_vis = None
             prev_gray = gray
 
+            # ---------- Processing frame (downscaled for YOLO only) ----------
+            if proc_scale < 1.0:
+                proc_frame = cv2.resize(frame, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
+            else:
+                proc_frame = frame
+
             # ---------- YOLO ----------
-            result = model(frame, conf=args.conf, iou=args.iou, verbose=False)[0]
+            result = model(proc_frame, conf=args.conf, iou=args.iou, verbose=False)[0]
             detections = []
             if result.boxes is not None:
                 for b in result.boxes:
@@ -537,6 +553,13 @@ def main():
 
                     if allowed_classes is not None and cls_name.lower() not in allowed_classes:
                         continue
+
+                    # Scale detections back to full-res coordinates for tracking/overlay/output
+                    if proc_scale < 1.0:
+                        x1 *= inv_scale
+                        y1 *= inv_scale
+                        x2 *= inv_scale
+                        y2 *= inv_scale
 
                     detections.append(([x1, y1, x2 - x1, y2 - y1], conf, cls_name))
 
@@ -760,6 +783,7 @@ def main():
                         f"Frame: {frame_idx}",
                         f"Proc FPS: {fps_ema:.1f}",
                         f"Image: {w}x{h}",
+                        f"YOLO: {proc_w}x{proc_h} ({proc_scale:.2f}x)",
                         f"Output: {tiled_size[0]}x{tiled_size[1]}",
                         f"Selected: {selected_alias}",
                         f"dx raw : {dx_raw:+.1f} px",
@@ -781,6 +805,7 @@ def main():
                         f"Frame: {frame_idx}",
                         f"Proc FPS: {fps_ema:.1f}",
                         f"Image: {w}x{h}",
+                        f"YOLO: {proc_w}x{proc_h} ({proc_scale:.2f}x)",
                         f"Output: {tiled_size[0]}x{tiled_size[1]}",
                         "Selected: none",
                         "dx raw : N/A",

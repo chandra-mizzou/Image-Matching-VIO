@@ -34,6 +34,7 @@ def parse_args():
     )
 
     p.add_argument("--display", action="store_true", help="Show live display window for click selection")
+    p.add_argument("--no-flow", action="store_true", help="Disable optical-flow tile")
     p.add_argument("--panel-width", type=int, default=420, help="Info panel width (px) when tiling window/video")
     p.add_argument("--click-nearest-threshold", type=float, default=120.0,
                    help="If click outside bboxes, nearest center within this px threshold can be selected")
@@ -140,6 +141,23 @@ def draw_info_panel(panel: np.ndarray, title: str, lines: List[str], dx: Optiona
         cv2.arrowedLine(panel, (cx, cy), (px, py), (0, 165, 255), 2, tipLength=0.18)
         cv2.circle(panel, (px, py), 5, (0, 165, 255), -1)
         cv2.putText(panel, "dx,dy indicator", (x0, y0 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (170, 170, 170), 2)
+
+
+def flow_to_bgr(flow: np.ndarray) -> np.ndarray:
+    """
+    Convert dense optical flow (H,W,2) to a BGR visualization.
+    Hue encodes direction, value encodes magnitude.
+    """
+    h, w = flow.shape[:2]
+    fx = flow[..., 0]
+    fy = flow[..., 1]
+    mag, ang = cv2.cartToPolar(fx, fy, angleInDegrees=False)
+
+    hsv = np.zeros((h, w, 3), dtype=np.uint8)
+    hsv[..., 0] = ((ang * 180.0 / np.pi) / 2.0).astype(np.uint8)  # [0..180)
+    hsv[..., 1] = 255
+    hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
 
 def pick_track_from_click(track_infos, click_xy, nearest_thresh):
@@ -373,7 +391,8 @@ def main():
     fx, fy = w / 2.0, h / 2.0
 
     panel_w = max(240, int(args.panel_width))
-    tiled_size = (w + panel_w, h)
+    tile_flow = not bool(args.no_flow)
+    tiled_size = (w * (2 if tile_flow else 1) + panel_w, h)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -414,7 +433,7 @@ def main():
     # Track trajectory history
     history = defaultdict(lambda: deque(maxlen=args.tail_length))
 
-    win = "Priority Tracker (tiled)"
+    win = "Priority Tracker (tiled+flow)" if tile_flow else "Priority Tracker (tiled)"
 
     def mouse_cb(event, x, y, flags, param):
         nonlocal pending_click
@@ -428,6 +447,7 @@ def main():
         cv2.setMouseCallback(win, mouse_cb)
 
     frame_idx = 0
+    prev_gray = None
 
     try:
         while True:
@@ -437,6 +457,22 @@ def main():
             frame_idx += 1
             selection_changed = False
             recover_tol_used = 0.0
+
+            # ---------- Optical Flow (dense) ----------
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if tile_flow:
+                if prev_gray is None:
+                    flow_vis = np.zeros_like(frame)
+                else:
+                    flow = cv2.calcOpticalFlowFarneback(
+                        prev_gray, gray, None,
+                        pyr_scale=0.5, levels=3, winsize=15,
+                        iterations=3, poly_n=5, poly_sigma=1.2, flags=0
+                    )
+                    flow_vis = flow_to_bgr(flow)
+            else:
+                flow_vis = None
+            prev_gray = gray
 
             # ---------- YOLO ----------
             result = model(frame, conf=args.conf, iou=args.iou, verbose=False)[0]
@@ -573,8 +609,11 @@ def main():
                     missing_count = 0
                     recovery_state = "LOST_CLEARED"
 
-            # ---------- Draw on FRAME (no offset overlay here) ----------
-            cv2.circle(frame, (int(fx), int(fy)), 4, (255, 255, 0), -1)
+            # ---------- Draw on tracked + flow frames (no offset overlay here) ----------
+            tracked = frame.copy()
+            cv2.circle(tracked, (int(fx), int(fy)), 4, (255, 255, 0), -1)
+            if tile_flow and flow_vis is not None:
+                cv2.circle(flow_vis, (int(fx), int(fy)), 4, (255, 255, 0), -1)
 
             for t in track_infos:
                 is_sel = (selected is not None and t["id"] == selected["id"])
@@ -584,11 +623,17 @@ def main():
                 pts = history[t["id"]]
                 if len(pts) >= 2:
                     for i in range(1, len(pts)):
-                        cv2.line(frame, pts[i - 1], pts[i], color, 2)
+                        cv2.line(tracked, pts[i - 1], pts[i], color, 2)
+                        if tile_flow and flow_vis is not None:
+                            cv2.line(flow_vis, pts[i - 1], pts[i], color, 2)
 
-                cv2.rectangle(frame, (t["x1"], t["y1"]), (t["x2"], t["y2"]), color, 2)
-                cv2.putText(frame, t["alias"], (t["x1"], max(20, t["y1"] - 10)),
+                cv2.rectangle(tracked, (t["x1"], t["y1"]), (t["x2"], t["y2"]), color, 2)
+                cv2.putText(tracked, t["alias"], (t["x1"], max(20, t["y1"] - 10)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
+                if tile_flow and flow_vis is not None:
+                    cv2.rectangle(flow_vis, (t["x1"], t["y1"]), (t["x2"], t["y2"]), color, 2)
+                    cv2.putText(flow_vis, t["alias"], (t["x1"], max(20, t["y1"] - 10)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
 
             # ---------- Compute offsets + CSV + info panel ----------
             info_panel = np.zeros((h, panel_w, 3), dtype=np.uint8)
@@ -602,8 +647,11 @@ def main():
 
                 dx_s, dy_s = kalman.update(dx_raw, dy_raw)
 
-                cv2.line(frame, (int(fx), int(fy)), (int(selected["cx"]), int(selected["cy"])), (0, 165, 255), 2)
-                cv2.circle(frame, (int(selected["cx"]), int(selected["cy"])), 5, (0, 165, 255), -1)
+                cv2.line(tracked, (int(fx), int(fy)), (int(selected["cx"]), int(selected["cy"])), (0, 165, 255), 2)
+                cv2.circle(tracked, (int(selected["cx"]), int(selected["cy"])), 5, (0, 165, 255), -1)
+                if tile_flow and flow_vis is not None:
+                    cv2.line(flow_vis, (int(fx), int(fy)), (int(selected["cx"]), int(selected["cy"])), (0, 165, 255), 2)
+                    cv2.circle(flow_vis, (int(selected["cx"]), int(selected["cy"])), 5, (0, 165, 255), -1)
 
                 # Update velocity model for recovery
                 current_center = (selected["cx"], selected["cy"])
@@ -671,7 +719,10 @@ def main():
                     dy=None,
                 )
 
-            tiled = np.hstack([frame, info_panel])
+            if tile_flow and flow_vis is not None:
+                tiled = np.hstack([tracked, flow_vis, info_panel])
+            else:
+                tiled = np.hstack([tracked, info_panel])
             writer.write(tiled)
 
             # ---------- Controls ----------

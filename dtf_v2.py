@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import time
 import warnings
 from collections import defaultdict, deque
 from pathlib import Path
@@ -492,9 +493,12 @@ def main():
 
     frame_idx = 0
     prev_gray = None
+    t_prev = time.perf_counter()
+    fps_ema = None
 
     try:
         while True:
+            t0 = time.perf_counter()
             ret, frame = cap.read()
             if not ret:
                 break
@@ -691,6 +695,12 @@ def main():
 
             # ---------- Compute offsets + CSV + info panel ----------
             info_panel = np.zeros((h, panel_w, 3), dtype=np.uint8)
+            # processing FPS (EMA for stability)
+            t1 = time.perf_counter()
+            dt = max(1e-6, t1 - t_prev)
+            inst_fps = 1.0 / dt
+            fps_ema = inst_fps if fps_ema is None else (0.90 * fps_ema + 0.10 * inst_fps)
+            t_prev = t1
 
             if selected is not None:
                 dx_raw = selected["cx"] - fx
@@ -743,6 +753,10 @@ def main():
                     info_panel,
                     title="Tracking",
                     lines=[
+                        f"Frame: {frame_idx}",
+                        f"Proc FPS: {fps_ema:.1f}",
+                        f"Image: {w}x{h}",
+                        f"Output: {tiled_size[0]}x{tiled_size[1]}",
                         f"Selected: {selected_alias}",
                         f"dx raw : {dx_raw:+.1f} px",
                         f"dy raw : {dy_raw:+.1f} px",
@@ -760,6 +774,10 @@ def main():
                     info_panel,
                     title="Tracking",
                     lines=[
+                        f"Frame: {frame_idx}",
+                        f"Proc FPS: {fps_ema:.1f}",
+                        f"Image: {w}x{h}",
+                        f"Output: {tiled_size[0]}x{tiled_size[1]}",
                         "Selected: none",
                         "dx raw : N/A",
                         "dy raw : N/A",

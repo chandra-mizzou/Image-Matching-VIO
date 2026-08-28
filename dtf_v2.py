@@ -76,6 +76,8 @@ def parse_args():
     p.add_argument("--kalman-measurement-noise", type=float, default=5e-1, help="Kalman measurement noise")
 
     p.add_argument("--embedder-gpu", action="store_true", help="Use GPU for DeepSORT embedder")
+    p.add_argument("--max-frames", type=int, default=0,
+                   help="Process at most this many frames (0 = process entire video)")
     return p.parse_args()
 
 
@@ -503,6 +505,8 @@ def main():
             if not ret:
                 break
             frame_idx += 1
+            if args.max_frames and frame_idx > int(args.max_frames):
+                break
             selection_changed = False
             recover_tol_used = 0.0
 

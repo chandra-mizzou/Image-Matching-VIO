@@ -34,7 +34,15 @@ def parse_args():
     )
 
     p.add_argument("--display", action="store_true", help="Show live display window for click selection")
-    p.add_argument("--no-flow", action="store_true", help="Disable optical-flow tile")
+    p.add_argument("--no-flow", action="store_true", help="Disable optical-flow tile (arrows can still be drawn)")
+    p.add_argument("--no-flow-arrows", action="store_true", help="Disable drawing optical-flow arrows on tracked view")
+    p.add_argument("--flow-arrow-step", type=int, default=24, help="Arrow grid step in pixels")
+    p.add_argument("--flow-arrow-scale", type=float, default=2.0, help="Arrow length scale applied to flow vectors")
+    p.add_argument("--flow-arrow-min-mag", type=float, default=0.6, help="Minimum flow magnitude to draw an arrow")
+    p.add_argument("--display-layout", choices=["row", "grid"], default="grid",
+                   help="Display-only layout; output video remains in a single row")
+    p.add_argument("--display-max-width", type=int, default=1280, help="Max display width (px)")
+    p.add_argument("--display-max-height", type=int, default=720, help="Max display height (px)")
     p.add_argument("--panel-width", type=int, default=420, help="Info panel width (px) when tiling window/video")
     p.add_argument("--click-nearest-threshold", type=float, default=120.0,
                    help="If click outside bboxes, nearest center within this px threshold can be selected")
@@ -158,6 +166,35 @@ def flow_to_bgr(flow: np.ndarray) -> np.ndarray:
     hsv[..., 1] = 255
     hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+
+def draw_flow_arrows(
+    img: np.ndarray,
+    flow: np.ndarray,
+    step: int = 24,
+    scale: float = 2.0,
+    min_mag: float = 0.6,
+    color: Tuple[int, int, int] = (255, 255, 0),
+):
+    """
+    Draw a sparse arrow field on img using dense optical flow vectors.
+    Arrows are drawn on a grid (every `step` px). Only vectors above `min_mag` are drawn.
+    """
+    if flow is None:
+        return
+    h, w = img.shape[:2]
+    step = max(6, int(step))
+    for y in range(step // 2, h, step):
+        for x in range(step // 2, w, step):
+            fx, fy = flow[y, x]
+            mag = float((fx * fx + fy * fy) ** 0.5)
+            if mag < float(min_mag):
+                continue
+            x2 = int(round(x + fx * float(scale)))
+            y2 = int(round(y + fy * float(scale)))
+            x2 = int(clamp(x2, 0, w - 1))
+            y2 = int(clamp(y2, 0, h - 1))
+            cv2.arrowedLine(img, (x, y), (x2, y2), color, 1, tipLength=0.25)
 
 
 def pick_track_from_click(track_infos, click_xy, nearest_thresh):
@@ -433,14 +470,21 @@ def main():
     # Track trajectory history
     history = defaultdict(lambda: deque(maxlen=args.tail_length))
 
-    win = "Priority Tracker (tiled+flow)" if tile_flow else "Priority Tracker (tiled)"
+    win = "Priority Tracker"
 
     def mouse_cb(event, x, y, flags, param):
         nonlocal pending_click
         if event == cv2.EVENT_LBUTTONDOWN:
-            # Only accept clicks inside the video frame area (not the info panel)
-            if 0 <= x < w and 0 <= y < h:
-                pending_click = (x, y)
+            # Click selection is based on the displayed image; map back to original tracked-frame coords.
+            # Tracked view is always top-left in both display layouts.
+            s = mouse_cb.disp_scale
+            if s <= 0:
+                return
+            tw = int(round(w * s))
+            th = int(round(h * s))
+            if 0 <= x < tw and 0 <= y < th:
+                pending_click = (int(x / s), int(y / s))
+    mouse_cb.disp_scale = 1.0
 
     if args.display:
         cv2.namedWindow(win)
@@ -460,16 +504,15 @@ def main():
 
             # ---------- Optical Flow (dense) ----------
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            flow = None
+            if prev_gray is not None:
+                flow = cv2.calcOpticalFlowFarneback(
+                    prev_gray, gray, None,
+                    pyr_scale=0.5, levels=3, winsize=15,
+                    iterations=3, poly_n=5, poly_sigma=1.2, flags=0
+                )
             if tile_flow:
-                if prev_gray is None:
-                    flow_vis = np.zeros_like(frame)
-                else:
-                    flow = cv2.calcOpticalFlowFarneback(
-                        prev_gray, gray, None,
-                        pyr_scale=0.5, levels=3, winsize=15,
-                        iterations=3, poly_n=5, poly_sigma=1.2, flags=0
-                    )
-                    flow_vis = flow_to_bgr(flow)
+                flow_vis = np.zeros_like(frame) if flow is None else flow_to_bgr(flow)
             else:
                 flow_vis = None
             prev_gray = gray
@@ -615,6 +658,17 @@ def main():
             if tile_flow and flow_vis is not None:
                 cv2.circle(flow_vis, (int(fx), int(fy)), 4, (255, 255, 0), -1)
 
+            # Draw optical-flow arrows ONLY on the tracked view
+            if not bool(args.no_flow_arrows) and flow is not None:
+                draw_flow_arrows(
+                    tracked,
+                    flow,
+                    step=args.flow_arrow_step,
+                    scale=args.flow_arrow_scale,
+                    min_mag=args.flow_arrow_min_mag,
+                    color=(255, 255, 0),
+                )
+
             for t in track_infos:
                 is_sel = (selected is not None and t["id"] == selected["id"])
                 color = (0, 255, 0) if is_sel else (0, 0, 255)
@@ -727,7 +781,30 @@ def main():
 
             # ---------- Controls ----------
             if args.display:
-                cv2.imshow(win, tiled)
+                # Display-only layout and scaling to fit screen
+                if args.display_layout == "grid":
+                    if tile_flow and flow_vis is not None:
+                        top = np.hstack([tracked, flow_vis])
+                        bottom = cv2.resize(info_panel, (top.shape[1], h), interpolation=cv2.INTER_AREA)
+                        disp = np.vstack([top, bottom])
+                    else:
+                        top = np.hstack([tracked, info_panel])
+                        bottom = np.zeros_like(top)
+                        disp = np.vstack([top, bottom])
+                else:
+                    disp = tiled
+
+                max_w = max(320, int(args.display_max_width))
+                max_h = max(240, int(args.display_max_height))
+                scale = min(max_w / disp.shape[1], max_h / disp.shape[0], 1.0)
+                mouse_cb.disp_scale = scale
+                if scale < 1.0:
+                    disp_show = cv2.resize(disp, (int(disp.shape[1] * scale), int(disp.shape[0] * scale)),
+                                           interpolation=cv2.INTER_AREA)
+                else:
+                    disp_show = disp
+
+                cv2.imshow(win, disp_show)
                 key = cv2.waitKey(1) & 0xFF
 
                 if key == 27:  # ESC
